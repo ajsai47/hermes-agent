@@ -1,0 +1,115 @@
+name: Hermes catalog admission and tests
+on:
+  push:
+    branches: [codex/claude-mem-fork-ci]
+permissions:
+  contents: read
+jobs:
+  structural:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: NousResearch/hermes-agent
+          ref: c961cc6227a51205b2676d4c1f718dd1ea897f9d
+          persist-credentials: false # this job is read-only
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Install ruamel.yaml
+        uses: ./.github/actions/retry
+        with:
+          command: pip install ruamel.yaml==0.18.17
+
+      - name: Validate catalog files (structural)
+        run: |
+          set -euo pipefail
+          # Validating the whole directory is simpler than diffing and keeps
+          # the invariant that EVERYTHING in plugin-catalog/ stays valid.
+          python3 scripts/validate_plugin_catalog.py plugin-catalog/
+
+  pinned-source-validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: NousResearch/hermes-agent
+          ref: c961cc6227a51205b2676d4c1f718dd1ea897f9d
+          # Full commit graph + tags, blobs on demand: the diff below needs the
+          # merge commit's first parent, and Hermes resolves its own version
+          # from the release tags merged into HEAD. A shallow checkout reports
+          # "unknown", which plugins checking the host version reject (omh).
+          fetch-depth: 0
+          filter: blob:none
+          # `hermes plugins validate` below runs pinned-repo code; keep the
+          # job's token out of .git/config where that code could read it.
+          persist-credentials: false
+
+      - name: Verify both parents and the catalog lane
+        run: |
+          test "$(git rev-parse HEAD^2)" = 9382ebc981319c38f89f39986095506a60f5bc69
+          test "$(git rev-parse HEAD^1)" = 7911d1967194b2fa9bfb659c8576000d875231b2
+          git diff --name-only HEAD^1 HEAD | python3 scripts/ci/classify_changes.py
+      - name: Find changed catalog entries
+        id: changed
+        run: python3 -I "$GITHUB_WORKSPACE/scripts/ci/catalog_changed_entries.py"
+
+      - name: Confirm the review includes Claude-Mem
+        env:
+          FILES: ${{ steps.changed.outputs.files }}
+        run: test "$FILES" = plugin-catalog/claude-mem.yaml
+      - name: Prepare Hermes from the PR's own checkout
+        if: steps.changed.outputs.files != ''
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          extras: '[]'
+
+      - name: Clone each entry at its pinned sha and validate
+        if: steps.changed.outputs.files != ''
+        env:
+          CHANGED_FILES: ${{ steps.changed.outputs.files }}
+          # A hostile repo URL must never block the job on a credential prompt.
+          GIT_TERMINAL_PROMPT: "0"
+          # `gh attestation verify` (README rule 17) reads the attestation from
+          # GitHub and needs a token. Read-only default token; the step runs
+          # pinned-repo code, so nothing broader is exposed here.
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I "$GITHUB_WORKSPACE/scripts/ci/catalog_validate_pinned_entries.py"
+
+  catalog-tests:
+    name: Catalog tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: NousResearch/hermes-agent
+          ref: c961cc6227a51205b2676d4c1f718dd1ea897f9d
+          persist-credentials: false
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the catalog tests
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
+          echo "Catalog test files (${#FILES[@]}):"; printf '  %s\n' "${FILES[@]}"
+          scripts/run_tests.sh "${FILES[@]}"
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
